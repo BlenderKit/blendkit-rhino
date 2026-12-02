@@ -110,24 +110,26 @@ working.
 The Go HTTP client is shared across all Blendkit integrations (Blender, Rhino,
 and others) and lives in its own repo,
 [bk_client](https://github.com/BlenderKit/bk_client), included here as a git
-submodule. After cloning, fetch it with:
+submodule configured to track `main`. Every deploy/package script fetches the
+latest `main` commit before building, so the recorded submodule commit is only
+a fallback for initial checkout. After cloning, initialize it with:
 
 ```
-git submodule update --init
+git submodule update --init --remote
 ```
 
-The deploy scripts locate the client source/binary in this order:
+The deploy scripts use only `bk_client/`; they no longer fall back to sibling
+checkouts or stale prebuilt binaries. A fetch or build failure stops deployment
+rather than silently packaging an older client.
 
-1. `BLENDKIT_CLIENT_DIR` environment variable (explicit override),
-2. `bk_client/client/` — the submodule (macOS script; the canonical location),
-3. legacy sibling-checkout paths (`../client/`,
-   `../source_addon/blenderkit/client/`, …) kept for older dev setups.
-
-On macOS, `deploy_rhino.sh` builds the client on every run (`go build`, output
-`bk_client-macos-<arch>`), targeting the host architecture so an Apple Silicon
-Mac always gets a native arm64 binary; pass `--noclient` to reuse the existing
-binary. On Windows, `deploy_rhino.bat` expects a pre-built client — build it
-once in `bk_client/client/` with `go build`, or set `BLENDKIT_CLIENT_DIR`.
+On macOS, `deploy_rhino.sh` builds the latest Client source natively as
+`bk_client-macos-<arch>`; this requires CGO and Xcode Command Line Tools. On
+Windows, `deploy_rhino.bat` builds `bk_client-windows-<arch>.exe`. The Windows
+macOS cross-pack fetches the latest Client commit and downloads that exact
+commit's macOS binary from GitHub Actions. If CI has not built that commit yet,
+the packer dispatches the Client build workflow and waits for it to succeed.
+Set `GH_TOKEN` (or `GITHUB_TOKEN`) with Actions read/write access, or
+authenticate the GitHub CLI with that access, before running the cross-pack.
 
 Note: the client **embeds** the Blender recipe scripts (`tools/*.py`) at build
 time via `go:embed`, so after editing a recipe you must rebuild the client.
@@ -136,8 +138,9 @@ embedded copy — but rebuilding keeps the two in sync.)
 
 ### Dev workflow
 
-1. Install Rhino 8 (Windows or macOS) and a Go toolchain.
-2. `git submodule update --init` to fetch the client.
+1. Install Rhino 8 (Windows or macOS) and a Go toolchain. On macOS, also install
+   Xcode Command Line Tools for the Client's CGO-based system tray.
+2. `git submodule update --init --remote` to initialize the client.
 3. Run `deploy/deploy_rhino.sh` (macOS) or `deploy/deploy_rhino.bat` (Windows).
    It builds the client and the `.rhp`, then copies both into Rhino's plug-ins
    folder (e.g. `%APPDATA%\McNeel\Rhinoceros\8.0\Plug-ins\Blendkit\`). On macOS
@@ -177,14 +180,16 @@ It refuses to run on a dirty working tree, bumps the version in
 `BlendkitRhino.csproj` and both `manifest*.yml` files, commits the bump
 (`release: 0.1.2`), builds and packs the **Windows** `.yak`
 (`deploy_rhino.bat`) and the **macOS** `.yak` (`pack_mac.bat`, which
-cross-builds the darwin/arm64 client), pushes both to
+downloads the exact-commit darwin/arm64 Client artifact), pushes both to
 <https://yak.rhino3d.com>, and tags `v0.1.2` in git.
 
 Prerequisites: `yak login` run at least once (token cached at
-`%APPDATA%\McNeel\yak.yml`) and Go on `PATH` for the darwin cross-compile. If
-the push fails with "error retrieving your cached token", run `yak login` and
-re-invoke `release.bat` with the same version — the version commit is already
-in place and the build steps reproduce the same `.yak` files.
+`%APPDATA%\McNeel\yak.yml`), Go on `PATH` for the Windows Client build, and
+GitHub Actions read/write access for `BlenderKit/bk_client` (via `GH_TOKEN` or
+authenticated `gh`) for the macOS artifact. If the push fails with "error
+retrieving your cached token", run `yak login` and re-invoke `release.bat` with
+the same version — the version commit is already in place and the build steps
+reproduce the same `.yak` files.
 
 Note that `deploy_rhino.bat` closes Rhino during the deploy step so the `.rhp`
 can be copied into the local plug-ins folder.

@@ -11,9 +11,9 @@ REM   2. Bumps <Version> in BlendkitRhino.csproj + version: in both
 REM      manifest.yml and manifest_mac.yml.
 REM   3. Commits the bump as a single commit ("release: X.Y.Z").
 REM   4. Runs deploy_rhino.bat  (builds + packs the Windows .yak).
-REM   5. Runs pack_mac.bat      (cross-builds + packs the macOS .yak,
-REM                              including patching the Mach-O exec bit
-REM                              that yak.exe drops on Windows).
+REM   5. Runs pack_mac.bat      (downloads the exact-commit macOS client and
+REM                              packs the macOS .yak, including patching
+REM                              the Mach-O exec bit that yak.exe drops).
 REM   6. yak push both .yak files to https://yak.rhino3d.com.
 REM   7. git tag vX.Y.Z and push the tag to origin.
 REM
@@ -22,8 +22,9 @@ REM (token is cached in %APPDATA%\McNeel\yak.yml). If push fails with
 REM "There was an error retrieving your cached token", run yak login
 REM and retry.
 REM
-REM Requires Go on PATH (or at C:\Program Files\Go\bin\go.exe) for the
-REM darwin/arm64 client cross-compile that pack_mac.bat does.
+REM Requires Go for the Windows Client build and GitHub Actions read/write
+REM access to BlenderKit/bk_client (GH_TOKEN or authenticated gh) for the
+REM exact-commit macOS Client artifact.
 
 setlocal EnableDelayedExpansion
 
@@ -120,10 +121,11 @@ if not exist "%YAK_FILE_WIN%" (
 )
 
 REM ---- Step 4/6: cross-pack macOS yak via pack_mac.bat ----------------
-REM Does the darwin/arm64 cross-compile + net7.0 .rhp build + yak build
-REM --platform mac + Mach-O exec bit patch. Builds before either yak push
+REM Fetches the darwin/arm64 artifact for the exact Client commit, then does
+REM the net7.0 .rhp build + yak build --platform mac + exec bit patch.
+REM Builds before either yak push
 REM so we don't end up with a "Win-only release" if Mac packing breaks.
-echo [release] Running pack_mac.bat (macOS cross-build + pack)...
+echo [release] Running pack_mac.bat (latest macOS Client artifact + pack)...
 call "%~dp0pack_mac.bat"
 if errorlevel 1 ( echo ERROR: pack_mac.bat failed. & exit /b 5 )
 
@@ -195,11 +197,10 @@ echo   1. Refuses to run with a dirty git tree.
 echo   2. Bumps ^<Version^> in BlendkitRhino.csproj and version: in both manifest yml files.
 echo   3. Commits the bump as "release: X.Y.Z".
 echo   4. Runs deploy_rhino.bat (builds + packs the Windows .yak).
-echo   5. Runs pack_mac.bat     (cross-builds + packs the macOS .yak).
+echo   5. Runs pack_mac.bat     (fetches latest macOS Client + packs the .yak).
 echo   6. yak push both .yak files to yak.rhino3d.com.
 echo   7. git tag v^<version^> + push the tag to origin.
 echo.
-echo Requires `yak login` to have run at least once on this machine,
-echo and Go on PATH (or at C:\Program Files\Go\bin\go.exe) for the
-echo darwin/arm64 client cross-compile.
+echo Requires `yak login`, Go for the Windows Client build, and GitHub Actions
+echo read/write access for BlenderKit/bk_client (via GH_TOKEN or authenticated gh).
 exit /b 1

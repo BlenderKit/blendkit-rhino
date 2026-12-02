@@ -7,7 +7,6 @@
 # Usage:
 #   ./deploy_rhino.sh                # build + copy + pack .yak + launch Rhino
 #   ./deploy_rhino.sh --nobuild      # skip dotnet build of the .rhp
-#   ./deploy_rhino.sh --noclient     # skip `go build` of the Go client
 #   ./deploy_rhino.sh --nokill       # don't kill Rhinoceros first
 #   ./deploy_rhino.sh --nolaunch     # don't open Rhino after deploy
 #   ./deploy_rhino.sh --nopack       # skip the .yak pack (fast local iteration)
@@ -17,7 +16,6 @@
 set -euo pipefail
 
 DO_BUILD=1
-DO_BUILD_CLIENT=1
 DO_KILL=1
 DO_LAUNCH=1
 # .yak now packs by default — tester / publish cycle wants it produced
@@ -27,7 +25,10 @@ DO_YAK_MIRROR=1
 for arg in "$@"; do
     case "$arg" in
         --nobuild)  DO_BUILD=0 ;;
-        --noclient) DO_BUILD_CLIENT=0 ;;
+        --noclient)
+            echo "[deploy] ERROR: --noclient is no longer supported; deployments must build the latest Client main."
+            exit 2
+            ;;
         --nokill)   DO_KILL=0 ;;
         --nolaunch) DO_LAUNCH=0 ;;
         --pack)     DO_PACK=1 ;;
@@ -40,42 +41,26 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 RHINO_DIR="$(cd "$HERE/.." && pwd)"
 REPO_ROOT="$(cd "$RHINO_DIR/.." && pwd)"
 
-# Locate the Go client binary. The client/ folder lives in the Blender
-# add-on repo; the Rhino and Blender repos are usually checked out as
-# siblings under a shared parent (e.g. .../blenderkit/source_addon and
-# .../blenderkit/source_rhino_addon). Resolution order (first hit wins):
-#   1. $BLENDKIT_CLIENT_DIR              — explicit override (env var)
-#   2. $RHINO_DIR/../client              — legacy "client/ is a
-#                                          sibling of the Rhino repo"
-#                                          layout
-#   3. $RHINO_DIR/../source_addon/blenderkit/client
-#                                        — current sibling-repo layout
-#                                          (Blender add-on repo named
-#                                          source_addon)
-#   4. $RHINO_DIR/../source_blenderkit_addon/blenderkit/client
-#                                        — historical sibling-repo
-#                                          name; kept for older checkouts
-#   5. $RHINO_DIR/../blenderkit/client   — Blender repo nested under
-#                                          this one
-if [ -n "${BLENDKIT_CLIENT_DIR:-}" ]; then
-    CLIENT_DIR="$BLENDKIT_CLIENT_DIR"
-elif [ -d "$RHINO_DIR/bk_client/client" ]; then
-    # Current layout: the unified Blendkit-Client (github.com/BlenderKit/bk_client)
-    # is a git submodule of this repo. Its Go source + recipes live here.
-    CLIENT_DIR="$RHINO_DIR/bk_client/client"
-elif [ -d "$RHINO_DIR/../client" ]; then
-    CLIENT_DIR="$RHINO_DIR/../client"
-elif [ -d "$RHINO_DIR/../source_addon/blenderkit/client" ]; then
-    CLIENT_DIR="$RHINO_DIR/../source_addon/blenderkit/client"
-elif [ -d "$RHINO_DIR/../source_blenderkit_addon/blenderkit/client" ]; then
-    CLIENT_DIR="$RHINO_DIR/../source_blenderkit_addon/blenderkit/client"
-elif [ -d "$RHINO_DIR/../blenderkit/client" ]; then
-    CLIENT_DIR="$RHINO_DIR/../blenderkit/client"
-else
-    CLIENT_DIR="$RHINO_DIR/../source_addon/blenderkit/client"
+if ! command -v git >/dev/null 2>&1; then
+    echo "[deploy] ERROR: git is required to fetch the latest bk_client main."
+    exit 1
 fi
-# Normalise so log output and error messages don't show ../.. paths.
-CLIENT_DIR="$(cd "$CLIENT_DIR" 2>/dev/null && pwd || echo "$CLIENT_DIR")"
+if ! git -C "$RHINO_DIR" submodule update --init --remote --checkout bk_client; then
+    echo "[deploy] ERROR: could not update bk_client to origin/main."
+    exit 1
+fi
+CLIENT_REPO="$RHINO_DIR/bk_client"
+CLIENT_DIR="$CLIENT_REPO/client"
+if [ ! -f "$CLIENT_DIR/go.mod" ]; then
+    echo "[deploy] ERROR: expected Go module not found at $CLIENT_DIR."
+    exit 1
+fi
+CLIENT_COMMIT="$(git -C "$CLIENT_REPO" rev-parse --short HEAD)"
+CLIENT_VERSION="$(tr -d '\r\n' < "$CLIENT_DIR/VERSION")"
+if [ -z "$CLIENT_VERSION" ]; then
+    echo "[deploy] ERROR: Client VERSION is missing or empty."
+    exit 1
+fi
 
 # Unified client binary name. Matches bk_client's dev.py BUILD_MATRIX
 # (`bk_client-{os}-{arch}`) and the plug-in's CandidateClientBinaryNames
@@ -88,6 +73,8 @@ case "$(uname -m)" in
     *)             CLIENT_NAME_ARCH=arm64 ;;
 esac
 CLIENT_BIN_NAME="bk_client-macos-${CLIENT_NAME_ARCH}"
+CLIENT_BIN_DIR="$RHINO_DIR/build/client"
+CLIENT_BIN="$CLIENT_BIN_DIR/$CLIENT_BIN_NAME"
 TARGET="$HOME/Library/Application Support/McNeel/Rhinoceros/8.0/Plug-ins/Blendkit"
 # Rhino 8 on macOS ships as "Rhino 8.app" (the older "Rhinoceros 8.app"
 # bundle name from earlier installers is also accepted as a fallback).
@@ -178,49 +165,38 @@ fi
 # --- 1) Build the Go client (native arm64 / amd64) -----------------
 #
 # The client is shipped as a single platform-native binary alongside
-# the .rhp. On macOS we always rebuild it before deploying because the
-# checked-in copy may be stale or for a different host arch — symptom:
-# old x86_64 binary on an Apple Silicon Mac runs under Rosetta and we
-# want the native variant. `go build` is fast (a couple of seconds) so
-# unconditional rebuild is fine; opt out with --noclient.
+# the .rhp. Always build the fetched main commit before deploying so a
+# stale binary can never be packaged. Native architecture selection also
+# avoids running an old x86_64 binary under Rosetta on Apple Silicon.
 #
-# go.mod pins `go 1.25`, which is newer than what most distros ship.
+# The macOS system tray needs CGO, so this native build requires Xcode
+# Command Line Tools (including clang). go.mod pins `go 1.25`, which is newer
+# than what most distros ship.
 # We rely on Go's GOTOOLCHAIN=auto behaviour (default since 1.21) to
 # auto-fetch the required toolchain — so even an older `go` on PATH
 # will produce a 1.25 build.
-if [ "$DO_BUILD_CLIENT" = "1" ]; then
-    # Map `uname -m` to GOARCH. We force this rather than letting Go
-    # default to its own host arch because a Rosetta-installed amd64
-    # Go on an Apple Silicon Mac will silently produce x86_64 binaries
-    # (so the deployed `client` runs under Rosetta — works, but slow,
-    # and confusing when the user expected native arm64).
-    HOST_ARCH="$(uname -m)"
-    case "$HOST_ARCH" in
-        arm64|aarch64) BUILD_GOARCH=arm64 ;;
-        x86_64|amd64)  BUILD_GOARCH=amd64 ;;
-        *)             BUILD_GOARCH="" ;;  # let Go decide
-    esac
-
-    if [ ! -d "$CLIENT_DIR" ]; then
-        echo "[deploy] WARNING: client source dir $CLIENT_DIR does not exist — skipping client build."
-    elif ! command -v go >/dev/null 2>&1; then
-        echo "[deploy] WARNING: 'go' not on PATH — skipping client build (existing $CLIENT_DIR/client will be used if present)."
-    else
-        if [ -n "$BUILD_GOARCH" ]; then
-            echo "[deploy] Building Go client $CLIENT_BIN_NAME (darwin/$BUILD_GOARCH, host $HOST_ARCH)..."
-            ( cd "$CLIENT_DIR" && GOTOOLCHAIN=auto GOOS=darwin GOARCH="$BUILD_GOARCH" go build -o "$CLIENT_BIN_NAME" . ) || {
-                echo "[deploy] ERROR: go build failed in $CLIENT_DIR — see output above."
-                exit 1
-            }
-        else
-            echo "[deploy] Building Go client $CLIENT_BIN_NAME (host default, uname -m=$HOST_ARCH)..."
-            ( cd "$CLIENT_DIR" && GOTOOLCHAIN=auto go build -o "$CLIENT_BIN_NAME" . ) || {
-                echo "[deploy] ERROR: go build failed in $CLIENT_DIR — see output above."
-                exit 1
-            }
-        fi
-    fi
+# Map `uname -m` to GOARCH. Force the native host arch rather than letting a
+# Rosetta-installed amd64 Go silently produce an x86_64 binary on Apple Silicon.
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    arm64|aarch64) BUILD_GOARCH=arm64 ;;
+    x86_64|amd64)  BUILD_GOARCH=amd64 ;;
+    *)
+        echo "[deploy] ERROR: unsupported macOS architecture: $HOST_ARCH"
+        exit 1
+        ;;
+esac
+if ! command -v go >/dev/null 2>&1; then
+    echo "[deploy] ERROR: Go is required to build the latest bk_client main."
+    exit 1
 fi
+echo "[deploy] Building Client main $CLIENT_COMMIT v$CLIENT_VERSION as $CLIENT_BIN_NAME..."
+mkdir -p "$CLIENT_BIN_DIR"
+( cd "$CLIENT_DIR" && GOTOOLCHAIN=auto GOOS=darwin GOARCH="$BUILD_GOARCH" CGO_ENABLED=1 \
+    go build -ldflags "-X main.ClientVersion=$CLIENT_VERSION" -o "$CLIENT_BIN" . ) || {
+    echo "[deploy] ERROR: Go Client build failed in $CLIENT_DIR."
+    exit 1
+}
 
 # --- 2) Build the C# .rhp shell (optional on macOS) ----------------
 #
@@ -323,24 +299,16 @@ deploy_to() {
     # leftover `client` / `blenderkit-client-*` / `client.exe` from an older
     # deploy would keep launching (and silently run an old embedded recipe)
     # even after we ship a fresh client. This was a real footgun.
-    src_bin=""
-    if [ -f "$CLIENT_DIR/$CLIENT_BIN_NAME" ]; then
-        src_bin="$CLIENT_DIR/$CLIENT_BIN_NAME"
-    elif [ -f "$CLIENT_DIR/client" ]; then
-        src_bin="$CLIENT_DIR/client"   # plain `go build` output (dev fallback)
+    if [ ! -f "$CLIENT_BIN" ]; then
+        echo "[deploy] ERROR: latest Client binary not found at $CLIENT_BIN."
+        exit 1
     fi
-    if [ -n "$src_bin" ]; then
-        # Remove stale binaries so the freshly-built one is unambiguously chosen.
-        rm -f "$dest/client/client" "$dest/client/client.exe" \
-              "$dest/client/blenderkit-client-"* "$dest/client/bk_client-"*
-        cp -f "$src_bin" "$dest/client/$CLIENT_BIN_NAME"
-        chmod +x "$dest/client/$CLIENT_BIN_NAME"
-        echo "[deploy]    Go client deployed as $CLIENT_BIN_NAME (from $(basename "$src_bin"))."
-    else
-        echo "[deploy]    WARNING: Go client binary not found at $CLIENT_DIR/$CLIENT_BIN_NAME."
-        echo "[deploy]             Build it: (cd \"$CLIENT_DIR\" && go build -o $CLIENT_BIN_NAME .)"
-        echo "[deploy]             Or set BLENDKIT_CLIENT_DIR to the folder containing the client binary."
-    fi
+    # Remove stale binaries so the freshly-built one is unambiguously chosen.
+    rm -f "$dest/client/client" "$dest/client/client.exe" \
+          "$dest/client/blenderkit-client-"* "$dest/client/bk_client-"*
+    cp -f "$CLIENT_BIN" "$dest/client/$CLIENT_BIN_NAME"
+    chmod +x "$dest/client/$CLIENT_BIN_NAME"
+    echo "[deploy]    Go client deployed as $CLIENT_BIN_NAME from main $CLIENT_COMMIT."
 
     # Bundled Blender-script recipes (tools/). The Go client resolves
     # `script_id` -> <exe_dir>/tools/<id>.py at runtime, so the

@@ -196,6 +196,11 @@ namespace Blendkit.Rhino
         private int _resultCount;
         private string _apiKey = "";
         private bool _loadingMore;
+        private readonly object _refreshGate = new object();
+        private bool _refreshInFlight;
+        private int _refreshRetryCount;
+        private DateTime _refreshRetryAfter = DateTime.MinValue;
+        private int _refreshRetryGeneration;
         // List of in-flight drag-and-drop sessions. Each owns its own preview
         // cube + captured drop point + task ids, so multiple downloads can
         // run in parallel and each one's progress cube fills independently.
@@ -1087,10 +1092,10 @@ namespace Blendkit.Rhino
             // RefreshReserveSeconds (3 days) of expiry, fire a refresh
             // now so the first search doesn't hit "Invalid token." and
             // bounce through the reactive recovery path. Fire-and-forget
-            // — the resulting `token_refresh` task lands on the dispatch
+            // — the resulting `login` task lands on the dispatch
             // we just started polling. Mirrors the addon's
             // on_startup_client_online_timer → ensure_token_refresh.
-            _ = AuthService.EnsureTokenRefreshAsync();
+            _ = RequestTokenRefreshAsync(force: false);
         }
 
         // (Label, value to send) pairs. Empty value = "no filter".
@@ -5425,8 +5430,12 @@ namespace Blendkit.Rhino
                 HandleThumbnailTask(task);
             else if (type == "login" && status == "finished")
                 HandleLoginTask(task);
+            else if (type == "login" && status == "error")
+                HandleLoginError(task);
             else if (type == "token_refresh" && status == "finished")
                 HandleTokenRefreshTask(task);
+            else if (type == "token_refresh" && status == "error")
+                HandleLoginError(task);
             else if (type == "categories_update" && status == "finished")
                 HandleCategoriesTask(task);
             else if (type == "run_blender_script")
@@ -5668,6 +5677,7 @@ namespace Blendkit.Rhino
                 : 0L;
             _apiKey = ak;
             AuthService.SaveTokens(ak, rk, expiresAt);
+            ResetRefreshState();
             RhinoApp.InvokeOnUiThread((Action)(() =>
             {
                 _profileLabel.Text = "Logged in.";
@@ -5685,11 +5695,10 @@ namespace Blendkit.Rhino
         }
 
         /// <summary>
-        /// `token_refresh` task — emitted by the Go client when our
-        /// /refresh_token call succeeds. Result payload is shaped the
-        /// same as a `login` result (access_token + refresh_token +
-        /// expires_in), so we persist it the same way. No UI fanfare:
-        /// the user is already logged in, we're just rotating creds.
+        /// Legacy `token_refresh` task. Current Go clients use `login`
+        /// for refresh results; older clients used this task type. The
+        /// result payload has the same token fields, so persist it the
+        /// same way without login UI fanfare.
         ///
         /// Subsequent /report polls automatically pick up the new
         /// _apiKey because ReportPoller reads it through a Func<string>
@@ -5714,15 +5723,120 @@ namespace Blendkit.Rhino
                 : 0L;
             _apiKey = ak;
             AuthService.SaveTokens(ak, rk, expiresAt);
+            ResetRefreshState();
             BkLog.W($"HandleTokenRefreshTask: rotated api_key (expires_in={expiresIn}s)");
+        }
+
+        private void HandleLoginError(JsonElement task)
+        {
+            lock (_refreshGate)
+            {
+                if (!_refreshInFlight) return;
+                _refreshInFlight = false;
+            }
+
+            if (AuthService.IsReauthRequired(task)
+                || (task.TryGetProperty("message_detailed", out var details)
+                    && details.ValueKind == JsonValueKind.String
+                    && (details.GetString() ?? "").IndexOf("invalid_grant", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                _apiKey = "";
+                AuthService.SaveTokens("", "", 0);
+                ResetRefreshState();
+                const string message = "Your Blendkit login expired. Please log in again.";
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    _profileLabel.Text = "Not logged in.";
+                    _loginBtn.Text = "Login";
+                    _notifBtn.Visible = false;
+                    _searchUrlBox.Visible = false;
+                    _hasFullPlan = false;
+                    _profileUserId = 0;
+                    _bookmarkedIds.Clear();
+                    _grid.SetHasFullPlan(false);
+                    _grid.SetBookmarkedIds(_bookmarkedIds);
+                    ApplyFilterVisibility();
+                    RebuildChipBar();
+                    SetStatus(message);
+                    OnSearch();
+                }));
+                return;
+            }
+
+            var retryable = AuthService.IsRetryableRefresh(task);
+            ScheduleRefreshRetry();
+            var messageText = task.TryGetProperty("message", out var msg)
+                ? (msg.GetString() ?? "Token refresh failed")
+                : "Token refresh failed";
+            SetStatus(retryable
+                ? "Could not refresh login; will retry later."
+                : messageText);
+        }
+
+        private async Task RequestTokenRefreshAsync(bool force, int? retryGeneration = null)
+        {
+            var (accessToken, refreshToken, expiresAt) = AuthService.LoadTokens();
+            if (string.IsNullOrEmpty(accessToken) || string.IsNullOrEmpty(refreshToken)) return;
+            if (!force && !AuthService.NeedsRefresh(
+                    accessToken, refreshToken, expiresAt, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                return;
+
+            lock (_refreshGate)
+            {
+                if (retryGeneration.HasValue && retryGeneration.Value != _refreshRetryGeneration) return;
+                if (_refreshInFlight || DateTime.UtcNow < _refreshRetryAfter) return;
+                _refreshInFlight = true;
+            }
+
+            try
+            {
+                await AuthService.RefreshTokenAsync(refreshToken, accessToken);
+            }
+            catch (Exception ex)
+            {
+                lock (_refreshGate) _refreshInFlight = false;
+                ScheduleRefreshRetry();
+                BkLog.W("Token refresh request failed; retry scheduled: " + ex.Message);
+            }
+        }
+
+        private void ScheduleRefreshRetry()
+        {
+            int delaySeconds;
+            int generation;
+            lock (_refreshGate)
+            {
+                delaySeconds = Math.Min(30 * (1 << Math.Min(_refreshRetryCount, 5)), 15 * 60);
+                _refreshRetryCount++;
+                _refreshRetryAfter = DateTime.UtcNow.AddSeconds(delaySeconds);
+                generation = ++_refreshRetryGeneration;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds));
+                await RequestTokenRefreshAsync(force: true, retryGeneration: generation);
+            });
+        }
+
+        private void ResetRefreshState()
+        {
+            lock (_refreshGate)
+            {
+                _refreshInFlight = false;
+                _refreshRetryCount = 0;
+                _refreshRetryAfter = DateTime.MinValue;
+                _refreshRetryGeneration++;
+            }
         }
 
         /// <summary>
         /// Reactive recovery for an "Invalid token." error from any task.
         /// Mirrors bkit_oauth's timer.task_error_overdrive: if we still
         /// have a refresh token, kick off a refresh and let the resulting
-        /// `token_refresh` task fix things on the next poll. Otherwise
-        /// clear creds locally — the user has to log in again.
+        /// `login` task fix things on the next poll. Older clients may emit
+        /// `token_refresh`, which is handled as well. Otherwise clear creds
+        /// locally — the user has to log in again.
         ///
         /// Throttle: don't fire more than once every 30 seconds, since a
         /// burst of in-flight requests will all 401 simultaneously and
@@ -5758,7 +5872,7 @@ namespace Blendkit.Rhino
                 return;
             }
             BkLog.W("Invalid token + refresh_token present → kicking off refresh");
-            _ = AuthService.RefreshTokenAsync(rk, _apiKey);
+            _ = RequestTokenRefreshAsync(force: true);
         }
 
         private void HandleThumbnailTask(JsonElement task)

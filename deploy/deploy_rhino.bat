@@ -10,27 +10,11 @@ REM   deploy_rhino.bat --nobuild  - skip the C# build (Python-only changes)
 REM   deploy_rhino.bat --nopack   - skip the .yak pack (fast local iteration)
 REM   deploy_rhino.bat --nokill   - don't kill Rhino before copying files
 REM   deploy_rhino.bat --launch   - start Rhino 8 after deploying
+REM The Go client is always fetched from bk_client main and rebuilt.
 
 setlocal EnableDelayedExpansion
 
 set RHINO_DIR=%~dp0..
-
-REM Locate the Go client binary. After splitting the Rhino plug-in
-REM into its own repo, this script no longer assumes a sibling
-REM client folder. Resolution order (first hit wins):
-REM   1. BLENDKIT_CLIENT_DIR env var        - explicit override
-REM   2. ..\client                          - legacy sibling layout
-REM   3. ..\..\source_blenderkit_addon\blenderkit\client
-REM                                         - default sibling-repo layout
-REM   4. ..\blenderkit\client               - Blender addon nested inside
-REM Plain nested IFs (no else-if chains): cmd parses parenthesised
-REM blocks once and trips on edge cases when nested deep.
-set CLIENT_DIR=
-if defined BLENDKIT_CLIENT_DIR set CLIENT_DIR=%BLENDKIT_CLIENT_DIR%
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\client\client.exe" set CLIENT_DIR=%RHINO_DIR%\..\client
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\..\source_blenderkit_addon\blenderkit\client\client.exe" set CLIENT_DIR=%RHINO_DIR%\..\..\source_blenderkit_addon\blenderkit\client
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\blenderkit\client\client.exe" set CLIENT_DIR=%RHINO_DIR%\..\blenderkit\client
-if not defined CLIENT_DIR set CLIENT_DIR=%RHINO_DIR%\..\..\source_blenderkit_addon\blenderkit\client
 
 REM REPO_ROOT kept as an alias for any callers that still reference it.
 set REPO_ROOT=%RHINO_DIR%\..
@@ -55,12 +39,58 @@ shift
 goto parse_args
 :args_done
 
+REM Always build from the latest bk_client main; never fall back to a
+REM prebuilt binary or a sibling checkout.
+where git >nul 2>&1
+if errorlevel 1 goto client_git_missing
+git -C "%RHINO_DIR%" submodule update --init --remote --checkout bk_client
+if errorlevel 1 goto client_update_failed
+set CLIENT_REPO=%RHINO_DIR%\bk_client
+set CLIENT_DIR=%CLIENT_REPO%\client
+if not exist "%CLIENT_DIR%\go.mod" goto client_source_missing
+for /f "delims=" %%C in ('git -C "%CLIENT_REPO%" rev-parse --short HEAD') do set CLIENT_COMMIT=%%C
+set CLIENT_VERSION=
+for /f "usebackq delims=" %%V in ("%CLIENT_DIR%\VERSION") do if not defined CLIENT_VERSION set CLIENT_VERSION=%%V
+if not defined CLIENT_VERSION goto client_version_missing
+
+set GO_EXE=
+where go >nul 2>&1 && set GO_EXE=go
+if not defined GO_EXE if exist "C:\Program Files\Go\bin\go.exe" set GO_EXE=C:\Program Files\Go\bin\go.exe
+if not defined GO_EXE goto client_go_missing
+
+set CLIENT_GOARCH=amd64
+set CLIENT_ARCH=x86_64
+if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+    set CLIENT_GOARCH=arm64
+    set CLIENT_ARCH=arm64
+)
+set CLIENT_BIN_NAME=bk_client-windows-%CLIENT_ARCH%.exe
+set CLIENT_BIN_DIR=%RHINO_DIR%\build\client
+set CLIENT_BIN=%CLIENT_BIN_DIR%\%CLIENT_BIN_NAME%
+if not exist "%CLIENT_BIN_DIR%" mkdir "%CLIENT_BIN_DIR%"
+echo [deploy] Building bk_client main %CLIENT_COMMIT% v%CLIENT_VERSION%...
+pushd "%CLIENT_DIR%" >nul
+set GOOS=windows
+set GOARCH=%CLIENT_GOARCH%
+set CGO_ENABLED=0
+set GOTOOLCHAIN=auto
+"%GO_EXE%" build -ldflags "-X main.ClientVersion=%CLIENT_VERSION%" -o "%CLIENT_BIN%" .
+set CLIENT_BUILD_RC=%ERRORLEVEL%
+set GOOS=
+set GOARCH=
+set CGO_ENABLED=
+set GOTOOLCHAIN=
+popd >nul
+if not "%CLIENT_BUILD_RC%"=="0" goto client_build_failed
+
 REM ---- Kill Rhino + any orphan Go client before touching deployed files ----
-REM A previous session that didn't shut down cleanly leaves client.exe alive
+REM A previous session that didn't shut down cleanly leaves the Go client alive
 REM and holding its own binary open, which silently fails the copy below.
 if "%DO_KILL_RHINO%"=="1" (
     taskkill /F /IM Rhino.exe >NUL 2>&1
     taskkill /F /IM client.exe >NUL 2>&1
+    taskkill /F /IM bk_client-windows-x86_64.exe >NUL 2>&1
+    taskkill /F /IM bk_client-windows-arm64.exe >NUL 2>&1
     REM 2s pause so Windows releases file handles before we try to copy.
     ping -n 3 127.0.0.1 >NUL
 )
@@ -193,31 +223,34 @@ xcopy /E /Y /I /Q "%RHINO_DIR%\python\blendkit_rhino" "%TARGET%\python\blendkit_
 REM Standalone helper scripts (e.g. blender_export.py) live directly under python/.
 copy /Y "%RHINO_DIR%\python\*.py" "%TARGET%\python\" >nul 2>&1
 
-REM ---- Copy Go client binary (shared with Blender addon) ----
-REM CLIENT_DIR resolved at the top — points at the Blender addon's
-REM client/ folder (or the legacy sibling client\ for dev setups that
-REM still ship them together).
-if exist "%CLIENT_DIR%\client.exe" (
-    copy /Y "%CLIENT_DIR%\client.exe" "%TARGET%\client\client.exe" >nul
-    echo [deploy] Go client binary copied from %CLIENT_DIR%.
+REM ---- Copy the freshly-built Go client -------------------------------
+if exist "%CLIENT_BIN%" (
+    for %%F in ("%TARGET%\client\bk_client-*") do if exist "%%~fF" del /Q "%%~fF"
+    for %%F in ("%TARGET%\client\blenderkit-client-*") do if exist "%%~fF" del /Q "%%~fF"
+    if exist "%TARGET%\client\client.exe" del /Q "%TARGET%\client\client.exe"
+    copy /Y "%CLIENT_BIN%" "%TARGET%\client\%CLIENT_BIN_NAME%" >nul
+    if errorlevel 1 (
+        echo [deploy] ERROR: failed to copy the latest Go client binary.
+        exit /b 2
+    )
+    echo [deploy] Go client %CLIENT_COMMIT% copied as %CLIENT_BIN_NAME%.
 ) else (
-    echo [deploy] WARNING: Go client not found at %CLIENT_DIR%\client.exe
-    echo [deploy]          Build it with: pushd "%CLIENT_DIR%" ^&^& go build ^&^& popd
-    echo [deploy]          Or set BLENDKIT_CLIENT_DIR to the folder containing client.exe.
+    echo [deploy] ERROR: built Go client not found at %CLIENT_BIN%.
+    exit /b 2
 )
 
 REM ---- Copy bundled Blender-script recipes (tools\) ----
 REM The Go client resolves script_id at runtime by looking up
 REM exe_dir\tools\id.py, so the recipes need to live next to
-REM client.exe in the deployed plug-in. Hosts calling
+REM the client binary in the deployed plug-in. Hosts calling
 REM script_id="export_glb" (BlenderConvertService) depend on these.
 if exist "%CLIENT_DIR%\tools" (
     if not exist "%TARGET%\client\tools" mkdir "%TARGET%\client\tools"
     xcopy /E /Y /I /Q "%CLIENT_DIR%\tools" "%TARGET%\client\tools\" >nul
     echo [deploy] Bundled Blender-script recipes copied to client\tools\.
 ) else (
-    echo [deploy] NOTE: %CLIENT_DIR%\tools not found - bundled script_id recipes unavailable.
-    echo [deploy]       Update the Blender add-on checkout or set BLENDKIT_CLIENT_DIR.
+    echo [deploy] ERROR: latest Client main is missing %CLIENT_DIR%\tools.
+    exit /b 2
 )
 
 REM ---- Optional: Blendkit.rui toolbar file ----
@@ -311,3 +344,27 @@ exit /b 0
 :build_failed
 echo [deploy] ERROR: dotnet build failed.
 exit /b 1
+
+:client_git_missing
+echo [deploy] ERROR: git is required to fetch the latest bk_client main.
+exit /b 3
+
+:client_update_failed
+echo [deploy] ERROR: could not update bk_client to origin/main.
+exit /b 3
+
+:client_source_missing
+echo [deploy] ERROR: bk_client submodule is missing client\go.mod.
+exit /b 3
+
+:client_version_missing
+echo [deploy] ERROR: bk_client\client\VERSION is missing or empty.
+exit /b 3
+
+:client_go_missing
+echo [deploy] ERROR: Go is required to build the latest bk_client main.
+exit /b 3
+
+:client_build_failed
+echo [deploy] ERROR: Go Client build failed.
+exit /b 3

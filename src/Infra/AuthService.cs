@@ -33,7 +33,7 @@ namespace Blendkit.Rhino.Infra
     ///   * <see cref="RefreshTokenAsync"/> GETs /refresh_token on the Go
     ///     client (yes, GET with a JSON body — that's the addon's
     ///     contract; see client_lib.refresh_token). The Go client emits
-    ///     a `token_refresh` task back with the new tokens; the panel
+    ///     a `login` task back with the new tokens; the panel
     ///     handles it identically to a fresh login.
     /// </summary>
     public static class AuthService
@@ -84,6 +84,25 @@ namespace Blendkit.Rhino.Infra
         {
             if (loginResult.ValueKind != JsonValueKind.Object) return "";
             return loginResult.TryGetProperty("refresh_token", out var t) ? (t.GetString() ?? "") : "";
+        }
+
+        public static bool IsReauthRequired(JsonElement task)
+        {
+            if (!task.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                return false;
+            if (result.TryGetProperty("reauth_required", out var required) && required.ValueKind == JsonValueKind.True)
+                return true;
+            return result.TryGetProperty("error_code", out var code)
+                && code.ValueKind == JsonValueKind.String
+                && string.Equals(code.GetString(), "invalid_grant", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsRetryableRefresh(JsonElement task)
+        {
+            return task.TryGetProperty("result", out var result)
+                && result.ValueKind == JsonValueKind.Object
+                && result.TryGetProperty("retryable", out var retryable)
+                && retryable.ValueKind == JsonValueKind.True;
         }
 
         /// <summary>
@@ -195,7 +214,8 @@ namespace Blendkit.Rhino.Infra
         /// <summary>
         /// Fire the Go client's token-refresh endpoint. The Go client makes
         /// the actual OAuth roundtrip to blendkit.com and, on success,
-        /// emits a `token_refresh` task whose payload looks identical to
+        /// emits a `login` task (older clients may emit `token_refresh`)
+        /// whose payload looks identical to
         /// a fresh login — the panel routes both through the same handler.
         ///
         /// The endpoint takes JSON on a GET (matches the addon's
@@ -221,7 +241,7 @@ namespace Blendkit.Rhino.Infra
         /// One-shot proactive refresh check. Reads the current tokens from
         /// disk, skips when no refresh is needed, otherwise fires
         /// <see cref="RefreshTokenAsync"/>. The result lands as a
-        /// `token_refresh` task on the panel's task dispatcher; this method
+        /// `login` task on the panel's task dispatcher; this method
         /// completes as soon as the request has been queued with the Go
         /// client, not when the refresh finishes.
         ///
