@@ -2,17 +2,17 @@
 REM Blendkit for Rhino 8 - cross-pack the macOS .yak from Windows.
 REM
 REM Why this exists:
-REM   deploy_rhino.bat packs the Windows yak (client.exe + net7.0-windows .rhp).
+REM   deploy_rhino.bat packs the Windows yak (bk_client + net7.0-windows .rhp).
 REM   On Mac the Go client must be a Mach-O binary, and the C# .rhp must come
 REM   from the cross-platform net7.0 target (no Win32 P/Invokes compiled in).
 REM   Doing a Mac release used to require running deploy_rhino.sh on a Mac.
 REM
 REM   This script reproduces the Mac yak from Windows by:
-REM     1. cross-compiling the Go client with GOOS=darwin GOARCH=arm64,
+REM     1. downloading the CI-built macOS client for the exact fetched commit,
 REM     2. dotnet build -f net7.0 for the cross-platform .rhp,
 REM     3. staging files alongside manifest_mac.yml (renamed to manifest.yml),
 REM     4. yak build --platform mac to produce blendkit-X.Y.Z-rh8_0-mac.yak,
-REM     5. patching the zip's external_attr on client/client to 0o100755 so
+REM     5. patching the zip's external_attr on the client binary to 0o100755 so
 REM        the executable bit survives — yak.exe on Windows defaults to 0,
 REM        which would leave the Mach-O non-executable on extract.
 REM
@@ -23,8 +23,8 @@ REM
 REM Output:
 REM   build\Release\packages\blendkit-<version>-rh8_0-mac.yak
 REM
-REM Requires Go on PATH (or at C:\Program Files\Go\bin\go.exe), the .NET 7
-REM SDK, and yak.exe (Rhino 8 install).
+REM Requires GitHub Actions read/write access for BlenderKit/bk_client (via
+REM GH_TOKEN/GITHUB_TOKEN or authenticated gh CLI), the .NET 7 SDK, and yak.exe.
 
 setlocal EnableDelayedExpansion
 
@@ -35,38 +35,28 @@ if /I "%~1"=="/?"     goto usage
 set RHINO_DIR=%~dp0..
 set YAK_EXE=C:\Program Files\Rhino 8\System\Yak.exe
 
-REM ---- Locate the Go client source dir ----------------------------------
-REM Mirrors the resolution in deploy_rhino.bat. CLIENT_DIR must contain
-REM main.go for `go build` to work.
-REM Resolution order:
-REM   1. BLENDKIT_CLIENT_DIR env var          - explicit override
-REM   2. ..\client                            - legacy "client/ sibling" layout
-REM   3. ..\source_addon\blenderkit\client    - new sibling-repo name (per bc9275d)
-REM   4. ..\source_blenderkit_addon\blenderkit\client
-REM                                           - historical sibling name
-REM   5. ..\blenderkit\client                 - Blender repo nested inside this one
-REM Sibling layout (one level up from source_rhino_plugin), not two.
-set CLIENT_DIR=
-if defined BLENDKIT_CLIENT_DIR set CLIENT_DIR=%BLENDKIT_CLIENT_DIR%
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\client\main.go" set CLIENT_DIR=%RHINO_DIR%\..\client
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\source_addon\blenderkit\client\main.go" set CLIENT_DIR=%RHINO_DIR%\..\source_addon\blenderkit\client
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\source_blenderkit_addon\blenderkit\client\main.go" set CLIENT_DIR=%RHINO_DIR%\..\source_blenderkit_addon\blenderkit\client
-if not defined CLIENT_DIR if exist "%RHINO_DIR%\..\blenderkit\client\main.go" set CLIENT_DIR=%RHINO_DIR%\..\blenderkit\client
-if not defined CLIENT_DIR (
-    echo ERROR: could not locate Go client source dir ^(no main.go found^).
-    echo Set BLENDKIT_CLIENT_DIR or check out source_blenderkit_addon
-    echo as a sibling of source_rhino_plugin.
+REM Always build from the latest bk_client main; never package a prebuilt or
+REM sibling-checkout binary.
+where git >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: git is required to fetch the latest bk_client main.
     exit /b 2
 )
-
-REM ---- Locate go.exe ----------------------------------------------------
-set GO_EXE=
-where go >nul 2>&1 && set GO_EXE=go
-if not defined GO_EXE if exist "C:\Program Files\Go\bin\go.exe" set GO_EXE=C:\Program Files\Go\bin\go.exe
-if not defined GO_EXE (
-    echo ERROR: 'go' not on PATH and not at C:\Program Files\Go\bin\go.exe.
-    echo Install Go from https://go.dev/dl/ to enable cross-compilation.
-    exit /b 3
+git -C "%RHINO_DIR%" submodule update --init --remote --checkout bk_client
+if errorlevel 1 (
+    echo ERROR: could not update bk_client to origin/main.
+    exit /b 2
+)
+set CLIENT_REPO=%RHINO_DIR%\bk_client
+set CLIENT_DIR=%CLIENT_REPO%\client
+if not exist "%CLIENT_DIR%\go.mod" (
+    echo ERROR: bk_client submodule is missing client\go.mod.
+    exit /b 2
+)
+for /f "delims=" %%C in ('git -C "%CLIENT_REPO%" rev-parse HEAD') do set CLIENT_COMMIT=%%C
+if not exist "%CLIENT_DIR%\VERSION" (
+    echo ERROR: bk_client\client\VERSION is missing.
+    exit /b 2
 )
 
 set STAGING=%RHINO_DIR%\build\Release-mac-pack
@@ -77,19 +67,17 @@ REM Match the Blender add-on's client naming (decide_client_binary_name
 REM in client_lib.py + dev.py). os = {windows,macos,linux}, arch =
 REM {x86_64,arm64}. The Rhino plug-in's runtime probe in
 REM BlendkitPlugIn.cs:CandidateClientBinaryNames() picks this up first.
-set CLIENT_BIN_NAME=blenderkit-client-macos-arm64
+set CLIENT_BIN_NAME=bk_client-macos-arm64
 
-REM Read the Go client's own version (separate from the plug-in's
-REM AssemblyVersion) from CLIENT_DIR\VERSION. The add-on's dev.py
-REM passes this via -ldflags so `--version` reflects the actual
-REM client build, not just the host's plug-in version.
+REM Read the Go client's version for the package log. The downloaded binary
+REM is built by CI from this exact commit and already embeds this version.
 set CLIENT_VERSION=
 for /f "usebackq delims=" %%V in ("%CLIENT_DIR%\VERSION") do (
     if not defined CLIENT_VERSION set CLIENT_VERSION=%%V
 )
 if not defined CLIENT_VERSION (
-    echo WARNING: could not read CLIENT_DIR\VERSION ^(%CLIENT_DIR%\VERSION^).
-    echo          Building without -ldflags client version embed.
+    echo ERROR: could not read Client version from %CLIENT_DIR%\VERSION.
+    exit /b 2
 )
 
 echo.
@@ -99,49 +87,21 @@ echo ==================================================
 echo  rhino dir   : %RHINO_DIR%
 echo  client src  : %CLIENT_DIR%
 echo  client ver  : %CLIENT_VERSION%
+echo  client main : %CLIENT_COMMIT%
 echo  client name : %CLIENT_BIN_NAME%
-echo  go          : %GO_EXE%
 echo  staging     : %STAGING%
 echo.
 
-REM ---- 1) Cross-compile Go client (darwin/arm64) -----------------------
-REM Naming + flags mirror the Blendkit add-on's dev.py (one-to-one),
-REM so a binary built by `blenderkit_client_build` from there drops in
-REM unchanged: GOOS/GOARCH set the target, CGO_ENABLED=0 forces a
-REM static build, -ldflags embeds the client version, and the output
-REM filename is `blenderkit-client-macos-arm64`.
-REM
-REM arm64 covers Apple Silicon Macs natively; Intel Macs run it under
-REM Rosetta 2 — fine for an HTTP proxy. Universal binary would need
-REM `lipo`, which is Mac-only.
-REM Wipe the whole staging dir up-front. Re-using a stale staging dir
-REM is how we ended up with both `client/client` (from an earlier short-
-REM name run) and `client/blenderkit-client-macos-arm64` (from a later
-REM run) ending up in the same .yak — yak.exe just zips whatever it
-REM finds. A clean staging dir guarantees the .yak's contents match
-REM exactly what this script wrote.
+REM ---- 1) Fetch CI-built Go client (darwin/arm64) ----------------------
+REM Wipe the whole staging dir up-front so the package contains exactly
+REM the binaries and resources built from the fetched Client commit.
 if exist "%STAGING%" rmdir /S /Q "%STAGING%"
 
-echo [pack_mac] Cross-compiling Go client (darwin/arm64) → %CLIENT_BIN_NAME%...
 if not exist "%STAGING%\client" mkdir "%STAGING%\client"
-pushd "%CLIENT_DIR%" >nul
-set GOOS=darwin
-set GOARCH=arm64
-set CGO_ENABLED=0
-set GOTOOLCHAIN=auto
-if defined CLIENT_VERSION (
-    "%GO_EXE%" build -ldflags "-X main.ClientVersion=%CLIENT_VERSION%" -o "%STAGING%\client\%CLIENT_BIN_NAME%" .
-) else (
-    "%GO_EXE%" build -o "%STAGING%\client\%CLIENT_BIN_NAME%" .
-)
-set GO_RC=%ERRORLEVEL%
-set GOOS=
-set GOARCH=
-set CGO_ENABLED=
-set GOTOOLCHAIN=
-popd >nul
-if not "%GO_RC%"=="0" (
-    echo ERROR: go build failed ^(exit %GO_RC%^).
+echo [pack_mac] Fetching %CLIENT_BIN_NAME% for Client commit %CLIENT_COMMIT%...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%RHINO_DIR%\deploy\fetch_client_artifact.ps1" -Commit "%CLIENT_COMMIT%" -ArtifactName "%CLIENT_BIN_NAME%" -Destination "%STAGING%\client\%CLIENT_BIN_NAME%"
+if errorlevel 1 (
+    echo ERROR: could not fetch the CI-built Client artifact for %CLIENT_COMMIT%.
     exit /b 4
 )
 
@@ -239,12 +199,12 @@ exit /b 0
 echo Usage: pack_mac.bat
 echo.
 echo Cross-builds the macOS .yak from this Windows machine:
-echo   1. go build for darwin/arm64
+echo   1. fetches the CI-built darwin/arm64 client for the current main commit
 echo   2. dotnet build -f net7.0 ^(cross-platform .rhp^)
-echo   3. yak build --platform mac
-echo   4. patches the zip's exec bit on client/client
+echo   3. stages the client, plugin, and resources
+echo   4. yak build --platform mac and patches the client's exec bit
 echo.
 echo Output: build\Release\packages\blendkit-^<version^>-rh8_0-mac.yak
 echo.
-echo Requires Go and the .NET 7 SDK on this machine.
+echo Requires GitHub Actions read/write access for BlenderKit/bk_client and the .NET 7 SDK.
 exit /b 1
