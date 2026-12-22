@@ -128,12 +128,6 @@ if not exist "%STAGING%\python" mkdir "%STAGING%\python"
 xcopy /E /Y /I /Q "%RHINO_DIR%\python\blendkit_rhino" "%STAGING%\python\blendkit_rhino\" >nul
 copy /Y "%RHINO_DIR%\python\*.py" "%STAGING%\python\" >nul 2>&1
 
-REM Client tools (Blender-script recipes referenced by script_id).
-if exist "%CLIENT_DIR%\tools" (
-    if not exist "%STAGING%\client\tools" mkdir "%STAGING%\client\tools"
-    xcopy /E /Y /I /Q "%CLIENT_DIR%\tools" "%STAGING%\client\tools\" >nul
-)
-
 REM Optional toolbar — copy if present in the source tree.
 if exist "%RHINO_DIR%\deploy\Blendkit.rui" (
     copy /Y "%RHINO_DIR%\deploy\Blendkit.rui" "%STAGING%\Blendkit.rui" >nul

@@ -8,9 +8,9 @@
 #   2. For every responding port: identifies the client (PID, version,
 #      whether it was spawned by the Blender add-on or by us).
 #   3. Probes the routes Rhino actually depends on -
-#      /report, /run_blender_script, /search, /refresh_token, /oauth2/logout -
+#      /report, /run_blender_script, /blender/asset_search, /refresh_token, /oauth2/logout -
 #      and reports the HTTP status of each. The handler at /run_blender_script
-#      should return 400 ("either script_id or script_path is required")
+#      should return 400 ("unknown script_id")
 #      when poked with {} — a 404 means the route was never registered,
 #      which is the unmistakable signature of a too-old client (v1.8.3
 #      and earlier never knew about that route).
@@ -34,6 +34,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $candidatePorts = if ($ProbePort) { $ProbePort } else { @(62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234) }
 
+# Header with which the Client on the port accepts requests, see ClientLib.cs.
+function Get-ClientHeaders {
+    param([int]$ClientPort)
+    foreach ($dir in @($env:LOCALAPPDATA, $env:TEMP)) {
+        $path = Join-Path $dir "blendkit_client\tokens\$ClientPort"
+        if (Test-Path $path) { return @{ 'Blendkit-Client-Token' = (Get-Content -Raw $path) } }
+    }
+    return @{}
+}
+
 # Routes Rhino's panel hits in the order they're typed in
 # BlendkitPanel.cs / Infra/*. We don't care about the HTTP-level
 # response details for every one — only that the route is registered.
@@ -41,9 +51,9 @@ $candidatePorts = if ($ProbePort) { $ProbePort } else { @(62485, 65425, 55428, 4
 $probeRoutes = @(
     @{ Path = '/report';              Method = 'POST'; Body = '{"app_id":99999,"api_key":"","addon_version":"diag","blender_version":"4.2.0","platform_version":"diag"}' },
     @{ Path = '/run_blender_script';  Method = 'POST'; Body = '{}' },
-    @{ Path = '/search';              Method = 'POST'; Body = '{}' },
-    @{ Path = '/refresh_token';       Method = 'GET';  Body = '{}' },
-    @{ Path = '/oauth2/logout';       Method = 'GET';  Body = '{}' }
+    @{ Path = '/blender/asset_search'; Method = 'POST'; Body = '{}' },
+    @{ Path = '/refresh_token';       Method = 'POST'; Body = '{}' },
+    @{ Path = '/oauth2/logout';       Method = 'POST'; Body = '{}' }
 )
 
 function Probe-One {
@@ -56,7 +66,7 @@ function Probe-One {
         # like a connection timeout from this end). Only attach a body
         # when there's actually one to send.
         $iwr = @{
-            Uri = $uri; Method = $Method; UseBasicParsing = $true; TimeoutSec = 3
+            Uri = $uri; Method = $Method; Headers = (Get-ClientHeaders $Port); UseBasicParsing = $true; TimeoutSec = 3
         }
         if ($null -ne $Body -and $Body -ne '') {
             $iwr.Body = $Body

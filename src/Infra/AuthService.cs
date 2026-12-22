@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -226,7 +225,7 @@ namespace Blendkit.Rhino.Infra
         /// </summary>
         public static Task RefreshTokenAsync(string refreshToken, string oldApiKey)
         {
-            return ClientLib.SendJsonAsync(HttpMethod.Get, "/refresh_token", new
+            return ClientLib.PostJsonAsync("/refresh_token", new
             {
                 app_id = Process.GetCurrentProcess().Id,
                 api_key = oldApiKey ?? "",
@@ -278,7 +277,7 @@ namespace Blendkit.Rhino.Infra
             if (string.IsNullOrEmpty(rk)) return;  // nothing to revoke
             try
             {
-                await ClientLib.SendJsonAsync(HttpMethod.Get, "/oauth2/logout", new
+                await ClientLib.PostJsonAsync("/oauth2/logout", new
                 {
                     app_id = Process.GetCurrentProcess().Id,
                     api_key = "",

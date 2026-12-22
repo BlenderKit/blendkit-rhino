@@ -5442,7 +5442,7 @@ namespace Blendkit.Rhino
             {
                 // The unified /run_blender_script endpoint feeds both
                 // GLB conversion (script_id="export_glb") and Rhino's
-                // host-specific material extraction (script_path=…).
+                // host-specific material extraction (script_id="rhino_material").
                 // We disambiguate purely by which queue holds the
                 // task_id — no enum on the task payload needed.
                 // Always route — the Go client's cache fast-path can

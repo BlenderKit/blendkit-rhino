@@ -239,20 +239,6 @@ if exist "%CLIENT_BIN%" (
     exit /b 2
 )
 
-REM ---- Copy bundled Blender-script recipes (tools\) ----
-REM The Go client resolves script_id at runtime by looking up
-REM exe_dir\tools\id.py, so the recipes need to live next to
-REM the client binary in the deployed plug-in. Hosts calling
-REM script_id="export_glb" (BlenderConvertService) depend on these.
-if exist "%CLIENT_DIR%\tools" (
-    if not exist "%TARGET%\client\tools" mkdir "%TARGET%\client\tools"
-    xcopy /E /Y /I /Q "%CLIENT_DIR%\tools" "%TARGET%\client\tools\" >nul
-    echo [deploy] Bundled Blender-script recipes copied to client\tools\.
-) else (
-    echo [deploy] ERROR: latest Client main is missing %CLIENT_DIR%\tools.
-    exit /b 2
-)
-
 REM ---- Optional: Blendkit.rui toolbar file ----
 REM If a Blendkit.rui has been authored once via Tools ^> Toolbar Layout
 REM in Rhino and saved next to the project, copy it alongside the .rhp.

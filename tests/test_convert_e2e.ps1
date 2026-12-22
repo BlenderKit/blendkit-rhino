@@ -66,10 +66,20 @@ Write-Host "Blender: $blender"
 $candidatePorts = @(62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234)
 if ($Port -gt 0) { $candidatePorts = @($Port) }
 
+# Header with which the Client on the port accepts requests, see ClientLib.cs.
+function Get-ClientHeaders {
+    param([int]$ClientPort)
+    foreach ($dir in @($env:LOCALAPPDATA, $env:TEMP)) {
+        $path = Join-Path $dir "blendkit_client\tokens\$ClientPort"
+        if (Test-Path $path) { return @{ 'Blendkit-Client-Token' = (Get-Content -Raw $path) } }
+    }
+    return @{}
+}
+
 function Probe-Capable {
     param([int]$P)
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$P/run_blender_script" -Method POST -Body '{}' -ContentType 'application/json' -UseBasicParsing -TimeoutSec 2
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$P/v1.14/run_blender_script" -Method POST -Headers (Get-ClientHeaders $P) -Body '{}' -ContentType 'application/json' -UseBasicParsing -TimeoutSec 2
         return [int]$r.StatusCode
     } catch [System.Net.WebException] {
         $rsp = $_.Exception.Response
@@ -167,7 +177,7 @@ $payload = @{
 Write-Host "POST /run_blender_script ..."
 $startMs = (Get-Date).Ticks / 10000
 try {
-    $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$activePort/run_blender_script" -Method POST -Body $payload -ContentType 'application/json' -UseBasicParsing -TimeoutSec 10
+    $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$activePort/v1.14/run_blender_script" -Method POST -Headers (Get-ClientHeaders $activePort) -Body $payload -ContentType 'application/json' -UseBasicParsing -TimeoutSec 10
 } catch {
     Write-Host "FAIL: POST /run_blender_script threw: $($_.Exception.Message)" -ForegroundColor Red
     if ($ownedClient -and -not $ownedClient.HasExited) { Stop-Process -Id $ownedClient.Id -Force }
@@ -199,7 +209,7 @@ $finalResult = $null
 
 while ((Get-Date) -lt $deadline) {
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$activePort/report" -Method POST -Body $reportBody -ContentType 'application/json' -UseBasicParsing -TimeoutSec 5
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$activePort/v1.14/report" -Method POST -Headers (Get-ClientHeaders $activePort) -Body $reportBody -ContentType 'application/json' -UseBasicParsing -TimeoutSec 5
         $tasks = ConvertFrom-Json $r.Content
         $ours = $tasks | Where-Object { $_.task_id -eq $taskId } | Select-Object -First 1
         if ($ours) {
