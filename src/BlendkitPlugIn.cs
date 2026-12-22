@@ -316,12 +316,19 @@ namespace Blendkit.Rhino
                 return;
             }
 
+            var freePort = ClientLib.FindFreePort();
+            if (freePort == null)
+            {
+                RhinoApp.WriteLine("[Blendkit] No port is available for the Go client.");
+                return;
+            }
+
             var logDir = Path.Combine(DefaultGlobalDir, "client");
             Directory.CreateDirectory(logDir);
             var logPath = Path.Combine(logDir, "rhino.log");
 
             var args =
-                "--port 62485 " +
+                $"--port {freePort} " +
                 "--server https://www.blendkit.com " +
                 "--proxy_which SYSTEM " +
                 "--ssl_context ENABLED " +

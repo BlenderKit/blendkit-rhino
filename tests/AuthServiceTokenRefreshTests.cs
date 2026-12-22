@@ -165,6 +165,33 @@ namespace Blendkit.Rhino.Tests
             Assert.Equal(0, AuthService.ExtractExpiresIn(doc.RootElement));
         }
 
+        [Fact]
+        public void IsReauthRequired_only_matches_invalid_grant_refresh_errors()
+        {
+            using var expired = System.Text.Json.JsonDocument.Parse(
+                "{\"result\":{\"refresh_error\":true,\"error_code\":\"invalid_grant\",\"reauth_required\":true}}");
+            using var transient = System.Text.Json.JsonDocument.Parse(
+                "{\"result\":{\"refresh_error\":true,\"error_code\":\"server_error\",\"retryable\":true}}");
+            using var malformed = System.Text.Json.JsonDocument.Parse(
+                "{\"result\":{\"error_code\":42}}");
+
+            Assert.True(AuthService.IsReauthRequired(expired.RootElement));
+            Assert.False(AuthService.IsReauthRequired(transient.RootElement));
+            Assert.False(AuthService.IsReauthRequired(malformed.RootElement));
+        }
+
+        [Fact]
+        public void IsRetryableRefresh_reads_structured_retry_metadata()
+        {
+            using var transient = System.Text.Json.JsonDocument.Parse(
+                "{\"result\":{\"refresh_error\":true,\"retryable\":true}}");
+            using var terminal = System.Text.Json.JsonDocument.Parse(
+                "{\"result\":{\"refresh_error\":true,\"retryable\":false}}");
+
+            Assert.True(AuthService.IsRetryableRefresh(transient.RootElement));
+            Assert.False(AuthService.IsRetryableRefresh(terminal.RootElement));
+        }
+
         /// <summary>
         /// Redirects %APPDATA% to a temp dir for the duration of a test, so
         /// SaveTokens / LoadTokens touch a sandboxed config.json instead

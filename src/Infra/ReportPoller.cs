@@ -17,11 +17,9 @@ namespace Blendkit.Rhino.Infra
     {
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly int _appId;
-        // Func, not string. The panel rotates _apiKey on token_refresh
-        // (handled in HandleTokenRefreshTask) and we want each /report
-        // POST to carry whatever the current key is, not whichever value
-        // was in scope when the poller was constructed at panel-load
-        // time. Cheap to call — just a field read on the panel.
+        // Func, not string. The panel rotates _apiKey on login or
+        // token_refresh tasks and we want each /report POST to carry the
+        // current key, not the value from panel construction.
         private readonly Func<string> _apiKeyProvider;
         private readonly string _addonVersion;
         private readonly Action<JsonElement> _onTask;

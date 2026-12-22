@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -23,6 +27,11 @@ namespace Blendkit.Rhino.Infra
             62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234
         };
 
+        /// <summary>API series of the Client this plug-in works with.</summary>
+        private const string ApiVersion = "v1.14";
+
+        private const string TokenHeader = "Blendkit-Client-Token";
+
         private static readonly HttpClient Http = new HttpClient();
         public static int? ActivePort { get; private set; }
 
@@ -41,8 +50,10 @@ namespace Blendkit.Rhino.Infra
                 {
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     cts.CancelAfter(TimeSpan.FromMilliseconds(500));
-                    var resp = await Http.GetAsync($"http://127.0.0.1:{port}/", cts.Token);
-                    // Client returns something (maybe 404) but it answered.
+                    using var req = CreateRequest(HttpMethod.Get, port, "/settings/get");
+                    using var resp = await Http.SendAsync(req, cts.Token);
+                    // Another program, or a Client with another API or user.
+                    if (!resp.IsSuccessStatusCode) continue;
                     ActivePort = port;
                     return port;
                 }
@@ -51,37 +62,72 @@ namespace Blendkit.Rhino.Infra
             return null;
         }
 
-        public static string BaseUrl
+        /// <summary>First candidate port on which nothing listens, or null.</summary>
+        public static int? FindFreePort()
         {
-            get
+            foreach (var port in CandidatePorts)
             {
-                if (ActivePort == null)
-                    throw new InvalidOperationException("Go client port not discovered yet.");
-                return $"http://127.0.0.1:{ActivePort}";
+                try
+                {
+                    using var tcp = new TcpClient();
+                    tcp.Connect("127.0.0.1", port);
+                }
+                catch (SocketException) { return port; }
             }
+            return null;
         }
 
-        public static Task<string> PostJsonAsync(string path, object payload, CancellationToken ct = default)
-            => SendJsonAsync(HttpMethod.Post, path, payload, ct);
+        /// <summary>
+        /// Files in which the Client on the port may store its token, in the
+        /// order to try. Mirrors tokenFilePaths in bk_client/client/access_token.go.
+        /// </summary>
+        private static IEnumerable<string> TokenPaths(int port)
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var dataDir = Environment.GetEnvironmentVariable(windows ? "LOCALAPPDATA" : "XDG_DATA_HOME");
+            if (string.IsNullOrEmpty(dataDir))
+                dataDir = windows
+                    ? Path.Combine(home, "AppData", "Local")
+                    : Path.Combine(home, ".local", "share");
+            var tempDir = Environment.GetEnvironmentVariable(windows ? "TEMP" : "TMPDIR");
+            foreach (var dir in new[] { dataDir, tempDir })
+                if (!string.IsNullOrEmpty(dir))
+                    yield return Path.Combine(dir, "blendkit_client", "tokens", port.ToString());
+        }
 
         /// <summary>
-        /// JSON body over any HTTP verb. Same exception semantics as
-        /// <see cref="PostJsonAsync"/>: drops the cached port + re-throws
-        /// on local-connect failure so the report loop can re-discover.
-        ///
-        /// We need the verb-agnostic form because the Blendkit Go
-        /// client's <c>/refresh_token</c> and <c>/oauth2/logout</c>
-        /// endpoints both take JSON on a GET (matches the addon's
-        /// <c>session.get(url, json=data)</c> calls in client_lib.py;
-        /// non-standard but established protocol contract).
+        /// Request carrying the token with which the Client on the port accepts
+        /// it. The token changes when the Client restarts, so it is read each time.
         /// </summary>
-        public static async Task<string> SendJsonAsync(HttpMethod method, string path, object payload, CancellationToken ct = default)
+        private static HttpRequestMessage CreateRequest(HttpMethod method, int port, string path)
+        {
+            var req = new HttpRequestMessage(method, $"http://127.0.0.1:{port}/{ApiVersion}{path}");
+            foreach (var tokenPath in TokenPaths(port))
+            {
+                try
+                {
+                    req.Headers.Add(TokenHeader, File.ReadAllText(tokenPath));
+                    break;
+                }
+                catch (IOException) { /* try next */ }
+                catch (UnauthorizedAccessException) { /* try next */ }
+            }
+            return req;
+        }
+
+        private static int RequirePort() => ActivePort
+            ?? throw new InvalidOperationException("Go client port not discovered yet.");
+
+        /// <summary>
+        /// POST a JSON body. Drops the cached port + re-throws on failure so
+        /// the report loop can re-discover the client.
+        /// </summary>
+        public static async Task<string> PostJsonAsync(string path, object payload, CancellationToken ct = default)
         {
             var json = JsonSerializer.Serialize(payload);
-            using var req = new HttpRequestMessage(method, BaseUrl + path)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json"),
-            };
+            using var req = CreateRequest(HttpMethod.Post, RequirePort(), path);
+            req.Content = new StringContent(json, Encoding.UTF8, "application/json");
             try
             {
                 var resp = await Http.SendAsync(req, ct);
@@ -93,21 +139,6 @@ namespace Blendkit.Rhino.Infra
                 // Connection refused / no route → drop cached port so
                 // the next request re-runs discovery. Re-throw so the
                 // caller still sees the failure for this attempt.
-                InvalidatePort();
-                throw;
-            }
-        }
-
-        public static async Task<string> GetAsync(string path, CancellationToken ct = default)
-        {
-            try
-            {
-                var resp = await Http.GetAsync(BaseUrl + path, ct);
-                resp.EnsureSuccessStatusCode();
-                return await resp.Content.ReadAsStringAsync();
-            }
-            catch (HttpRequestException) when (LooksLikeClientDied())
-            {
                 InvalidatePort();
                 throw;
             }
